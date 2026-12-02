@@ -1,0 +1,201 @@
+name: Render Video (Pre-Built Bundle Parallel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_tag:
+        description: "Ephemeral Release tag containing bundle.tar.gz + job.json"
+        required: true
+      title:
+        description: "Output MP4 title (without extension)"
+        required: true
+      quality:
+        description: "Resolution tier"
+        required: true
+        type: choice
+        options:
+          - 1080p
+          - 4k
+        default: "1080p"
+      shards:
+        description: "Number of parallel Ubuntu runners (max 20)"
+        required: false
+        default: "16"
+      concurrency:
+        description: "Per-runner concurrency (1 recommended on 2-vCPU SwiftShader runners)"
+        required: false
+        default: "1"
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.calc.outputs.matrix }}
+      total_frames: ${{ steps.calc.outputs.total_frames }}
+      composition: ${{ steps.calc.outputs.composition }}
+
+    steps:
+      - name: Download job manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JOB_TAG: ${{ inputs.job_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          for i in 1 2 3; do
+            gh release download "$JOB_TAG" --repo "$REPO" -p "job.json" --clobber && break
+            sleep 3
+          done
+
+      - name: Compute parallel frame shards
+        id: calc
+        env:
+          SHARDS: ${{ inputs.shards }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const job = JSON.parse(fs.readFileSync("job.json", "utf-8"));
+            const totalFrames = parseInt(job.totalFrames, 10);
+            if (!totalFrames || totalFrames < 1) {
+              console.error("Invalid totalFrames in job.json");
+              process.exit(1);
+            }
+            const shards = Math.max(1, Math.min(20, parseInt(process.env.SHARDS || "16", 10)));
+            const actualShards = Math.min(shards, totalFrames);
+            const chunkSize = Math.ceil(totalFrames / actualShards);
+            const include = [];
+            for (let i = 0; i < actualShards; i++) {
+              const start = i * chunkSize;
+              const end = Math.min(totalFrames - 1, (i + 1) * chunkSize - 1);
+              if (start <= end) {
+                include.push({ idx: String(i).padStart(2, "0"), start, end });
+              }
+            }
+            console.log(`Planned ${include.length} shards (${totalFrames} frames)`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `total_frames=${totalFrames}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `composition=${job.composition}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${JSON.stringify({ include })}\n`);
+          '
+
+  render_chunk:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install headless Chrome libs
+        run: |
+          for i in 1 2 3; do
+            sudo apt-get update && \
+            (sudo apt-get install -y --fix-missing libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 || \
+             sudo apt-get install -y --fix-missing libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2) && break
+            sleep 5
+          done
+
+      - name: Install runner dependencies
+        run: npm ci
+
+      - name: Download & extract pre-built bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JOB_TAG: ${{ inputs.job_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          for i in 1 2 3; do
+            gh release download "$JOB_TAG" --repo "$REPO" -p "bundle.tar.gz" -p "job.json" --clobber && break
+            sleep 3
+          done
+          mkdir -p bundle
+          tar -xzf bundle.tar.gz -C bundle
+          rm -f bundle.tar.gz
+
+      - name: Render shard ${{ matrix.idx }} (frames ${{ matrix.start }}-${{ matrix.end }})
+        env:
+          QUALITY: ${{ inputs.quality }}
+          CONC: ${{ inputs.concurrency }}
+          IDX: ${{ matrix.idx }}
+          START: ${{ matrix.start }}
+          END: ${{ matrix.end }}
+        run: |
+          EXTRA_FLAGS=""
+          if [ "$QUALITY" = "4k" ]; then
+            EXTRA_FLAGS="--4k"
+          fi
+          mkdir -p chunks
+          node runner/render_bundle.mjs \
+            --bundle=./bundle \
+            --job=./job.json \
+            --gl=swangle \
+            --concurrency="$CONC" \
+            --frames="${START}-${END}" \
+            --out="chunks/chunk_${IDX}.mp4" \
+            $EXTRA_FLAGS
+
+      - name: Upload shard ${{ matrix.idx }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.idx }}
+          path: chunks/chunk_${{ matrix.idx }}.mp4
+          retention-days: 1
+
+  merge:
+    needs: [plan, render_chunk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Download all rendered shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: chunks
+          merge-multiple: true
+
+      - name: Stitch shards into final MP4
+        env:
+          TITLE: ${{ inputs.title }}
+          QUALITY: ${{ inputs.quality }}
+        run: |
+          mkdir -p "Final Videos"
+          ls -1 chunks/chunk_*.mp4 | sort | awk '{print "file \x27" $0 "\x27"}' > list.txt
+          ffmpeg -y -f concat -safe 0 -i list.txt -c copy -movflags +faststart "Final Videos/${TITLE}_${QUALITY}.mp4"
+          ls -lh "Final Videos/${TITLE}_${QUALITY}.mp4"
+
+      - name: Upload final MP4 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.title }}-${{ inputs.quality }}
+          path: "Final Videos/*.mp4"
+          retention-days: 1
+
+  cleanup:
+    needs: [plan, render_chunk, merge]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+
+    steps:
+      - name: Delete ephemeral bundle release & tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JOB_TAG: ${{ inputs.job_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release delete "$JOB_TAG" --repo "$REPO" --yes --cleanup-tag || true

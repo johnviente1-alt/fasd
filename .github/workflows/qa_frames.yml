@@ -1,0 +1,187 @@
+name: QA Frames (Pre-Built Bundle Parallel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_tag:
+        description: "Ephemeral Release tag containing bundle.tar.gz + job.json"
+        required: true
+      round:
+        description: "QA round tag (r1, r2, r3...)"
+        required: false
+        default: "r1"
+      shards:
+        description: "Parallel Ubuntu runners (default 6; max 16)"
+        required: false
+        default: "6"
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.calc.outputs.matrix }}
+      vname: ${{ steps.calc.outputs.vname }}
+      composition: ${{ steps.calc.outputs.composition }}
+      shards: ${{ steps.calc.outputs.shards }}
+
+    steps:
+      - name: Download job manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JOB_TAG: ${{ inputs.job_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          for i in 1 2 3; do
+            gh release download "$JOB_TAG" --repo "$REPO" -p "job.json" --clobber && break
+            sleep 3
+          done
+
+      - name: Compute QA shards
+        id: calc
+        env:
+          SHARDS: ${{ inputs.shards }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const job = JSON.parse(fs.readFileSync("job.json", "utf-8"));
+            const totalFrames = Math.max(1, (job.qaPlan || []).length);
+            const reqShards = Math.max(1, Math.min(16, parseInt(process.env.SHARDS || "6", 10)));
+            const actualShards = Math.min(reqShards, totalFrames);
+            const include = Array.from({ length: actualShards }, (_, i) => ({
+              idx: String(i),
+              pad: String(i).padStart(2, "0"),
+            }));
+            console.log(`Planned ${actualShards} QA shards (${totalFrames} stills)`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `vname=${job.vname}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `composition=${job.composition}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `shards=${actualShards}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${JSON.stringify({ include })}\n`);
+          '
+
+  qa_shard:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install headless Chrome libs
+        run: |
+          for i in 1 2 3; do
+            sudo apt-get update && \
+            (sudo apt-get install -y --fix-missing libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 || \
+             sudo apt-get install -y --fix-missing libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2) && break
+            sleep 5
+          done
+
+      - name: Install runner dependencies
+        run: npm ci
+
+      - name: Download & extract pre-built bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JOB_TAG: ${{ inputs.job_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          for i in 1 2 3; do
+            gh release download "$JOB_TAG" --repo "$REPO" -p "bundle.tar.gz" -p "job.json" --clobber && break
+            sleep 3
+          done
+          mkdir -p bundle
+          tar -xzf bundle.tar.gz -C bundle
+          rm -f bundle.tar.gz
+
+      - name: Render QA shard ${{ matrix.idx }}/${{ needs.plan.outputs.shards }}
+        env:
+          ROUND: ${{ inputs.round }}
+          IDX: ${{ matrix.idx }}
+          SHARDS: ${{ needs.plan.outputs.shards }}
+        run: |
+          node runner/qa_bundle.mjs \
+            --bundle=./bundle \
+            --job=./job.json \
+            --round="$ROUND" \
+            --shard="${IDX}/${SHARDS}" \
+            --gl=swangle
+
+      - name: Upload QA shard ${{ matrix.pad }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-shard-${{ matrix.pad }}
+          path: renders/${{ needs.plan.outputs.vname }}_qa3_${{ inputs.round }}/*.jpg
+          retention-days: 1
+
+  stitch:
+    needs: [plan, qa_shard]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install --quiet pillow
+
+      - name: Download job manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JOB_TAG: ${{ inputs.job_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          for i in 1 2 3; do
+            gh release download "$JOB_TAG" --repo "$REPO" -p "job.json" --clobber && break
+            sleep 3
+          done
+
+      - name: Download all QA shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: qa-shard-*
+          path: renders/${{ needs.plan.outputs.vname }}_qa3_${{ inputs.round }}
+          merge-multiple: true
+
+      - name: Stitch paginated QA contact sheets
+        env:
+          ROUND: ${{ inputs.round }}
+        run: |
+          node runner/qa_bundle.mjs --job=./job.json --round="$ROUND" --stitch-only
+
+      - name: Upload QA sheets + 3x frames artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-${{ needs.plan.outputs.composition }}-${{ inputs.round }}
+          path: renders/${{ needs.plan.outputs.vname }}_qa3_${{ inputs.round }}/*.jpg
+          retention-days: 1
+
+  cleanup:
+    needs: [plan, qa_shard, stitch]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+
+    steps:
+      - name: Delete ephemeral bundle release & tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JOB_TAG: ${{ inputs.job_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release delete "$JOB_TAG" --repo "$REPO" --yes --cleanup-tag || true
